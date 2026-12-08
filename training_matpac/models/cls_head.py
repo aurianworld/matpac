@@ -35,6 +35,15 @@ class Cls_Head_Config:
                            "help": "initial ema decay rate"})
   ema_end_decay: float = field(
       default=1, metadata={"help": "final ema decay rate"})
+  centering: str = field(default="probs", metadata={
+      "help": "teacher target normalisation: probs (released: center = EMA of the centered softmax output), "
+              "logits (DINO: center = EMA of the raw teacher logits) or sinkhorn (SwAV / DINOv2 Sinkhorn-Knopp, "
+              "no center)"})
+  sinkhorn_iters: int = field(default=3, metadata={
+      "help": "Sinkhorn-Knopp iterations (centering=sinkhorn)"})
+  koleo: bool = field(default=False, metadata={
+      "help": "KoLeo regulariser on the student cls-head bottleneck (one masked token per clip); "
+              "weight = criterion.loss_weights.loss_koleo"})
 
 
 class Cls_Head(nn.Module):
@@ -62,11 +71,13 @@ class Cls_Head(nn.Module):
       if isinstance(m, nn.Linear) and m.bias is not None:
         nn.init.constant_(m.bias, 0)
 
-  def forward(self, x):
+  def forward(self, x, return_bottleneck=False):
     x = self.mlp(x)
     eps = 1e-6 if x.dtype == torch.float16 else 1e-12
-    x = nn.functional.normalize(x, dim=-1, p=2, eps=eps)
-    x = self.last_layer(x)
+    z = nn.functional.normalize(x, dim=-1, p=2, eps=eps)
+    x = self.last_layer(z)
+    if return_bottleneck:
+      return x, z
     return x
 
 
@@ -105,6 +116,35 @@ class Cls_Loss(nn.Module):
     # teacher centering and sharpening
     return F.softmax((teacher_output - self.center) / teacher_temp, dim=-1)
 
+  @torch.no_grad()
+  def sinkhorn_knopp_teacher(self, teacher_output, teacher_temp, n_iterations=3):
+    """Teacher targets whose prototype marginals are made uniform over all the masked tokens of the global batch
+    (SwAV / DINOv2 iBOT head), replaces centering. Each token's logits are shifted by their max before exp (the
+    column scaling is absorbed by the normalisation), so no column underflows to zero."""
+    shape = teacher_output.shape
+    logits = teacher_output.float().reshape(-1, shape[-1]) / teacher_temp
+    Q = torch.exp(logits - logits.max(dim=-1, keepdim=True)[0]).t()  # K x B
+    K = Q.shape[0]
+    B = torch.tensor(Q.shape[1], device=Q.device, dtype=Q.dtype)
+    sum_Q = Q.sum()
+    if dist.is_initialized():
+      dist.all_reduce(B)
+      dist.all_reduce(sum_Q)
+    Q /= sum_Q
+    tiny = torch.finfo(Q.dtype).tiny
+    for _ in range(n_iterations):
+      # rows: every prototype gets 1/K of the mass of the global batch
+      sum_of_rows = Q.sum(dim=1, keepdim=True)
+      if dist.is_initialized():
+        dist.all_reduce(sum_of_rows)
+      Q /= sum_of_rows.clamp_min(tiny)
+      Q /= K
+      # columns: every token gets 1/B of the mass
+      Q /= Q.sum(dim=0, keepdim=True).clamp_min(tiny)
+      Q /= B
+    Q *= B  # columns sum to 1
+    return Q.t().reshape(shape)
+
   def forward(self, student_output, teacher_out_softmaxed_centered, result):
     """
     Cross-entropy between softmax outputs of the teacher and student networks.
@@ -138,6 +178,8 @@ class Cls_Loss(nn.Module):
 
     n_diff_target = idx_targ.float().unique().numel()
     result["n_diff_target"] = n_diff_target
+    # student side: with Sinkhorn targets, cls_perplexity is ~K by construction
+    result["n_diff_pred"] = idx_pred.unique().numel()
 
     correct = (idx_targ == idx_pred).long().sum().item()
     count = idx_targ.numel()
@@ -174,9 +216,9 @@ class Cls_Loss(nn.Module):
   def reduce_center_update(self, teacher_output):
     self.updated = False
     self.len_teacher_output = teacher_output.shape[0] * teacher_output.shape[1]
-    # Sum over batch dimension
+    # Sum over batch dimension, in fp32: summed fp16 logits overflow (65504) once all-reduced over the batch
     self.async_batch_center = torch.sum(
-        teacher_output, dim=0, keepdim=True)
+        teacher_output.float(), dim=0, keepdim=True)
     # Sum over the number of patch/class tokens
     self.async_batch_center = torch.sum(
         self.async_batch_center, dim=1, keepdim=True)
@@ -199,3 +241,15 @@ class Cls_Loss(nn.Module):
           _t * (1 - self.center_momentum)
 
       self.updated = True
+
+
+def koleo_loss(x, eps=1e-8):
+  """KoLeo (Sablayrolles et al. 2019, DINOv2): -log of each vector's distance to its nearest neighbour in the batch.
+  x: (n, d), L2-normalised. Returns (n,)."""
+  x = x.float()
+  with torch.no_grad():
+    dots = x @ x.t()
+    dots.view(-1)[:: x.shape[0] + 1].fill_(-1)  # no self match
+    nn_idx = dots.argmax(dim=1)
+  distances = F.pairwise_distance(x, x[nn_idx], p=2, eps=eps)
+  return -torch.log(distances + eps)

@@ -44,7 +44,7 @@ from .utils import (
     get_exp_annealed_rate
 )
 
-from .cls_head import (Cls_Head_Config, Cls_Head, Cls_Loss)
+from .cls_head import (Cls_Head_Config, Cls_Head, Cls_Loss, koleo_loss)
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +158,7 @@ class GeneralModel(BaseFairseqModel):
       return result
 
     loss_cls, loss_pred, result_cls_pred = self.forward_cls_pred(**net_input)
+    loss_koleo = result_cls_pred.pop("loss_koleo", None)
 
     result = {**result, **result_cls_pred}
 
@@ -169,6 +170,8 @@ class GeneralModel(BaseFairseqModel):
     else:
       result["losses"]["loss_cls"] = loss_cls
       result["losses"]["loss_pred"] = loss_pred.view(-1)
+    if loss_koleo is not None:
+      result["losses"]["loss_koleo"] = loss_koleo
 
     result["sample_size"] = loss_cls.numel()
 
@@ -298,21 +301,39 @@ class GeneralModel(BaseFairseqModel):
     z_m = self.drop_cls_token(z_m)
 
     # The classification are projected with the Cls head.
-    p_hat_m = self.cls_student_head(z_hat_m)
+    if self.cls_head_cfg.koleo:
+      p_hat_m, bottleneck = self.cls_student_head(z_hat_m, return_bottleneck=True)
+    else:
+      p_hat_m = self.cls_student_head(z_hat_m)
     p_m = self.cls_teacher_head.model(z_m)
 
-    # Sharpening and Centering of the teacher output
-    p_m = self.cls_head_loss.softmax_center_teacher(p_m,
-                                                    teacher_temp)
+    if self.cls_head_cfg.centering == "sinkhorn":
+      # Sinkhorn-Knopp normalisation of the teacher output (no center)
+      p_m = self.cls_head_loss.sinkhorn_knopp_teacher(p_m, teacher_temp,
+                                                      n_iterations=self.cls_head_cfg.sinkhorn_iters)
+    else:
+      # Sharpening and Centering of the teacher output
+      logits_m = p_m
+      p_m = self.cls_head_loss.softmax_center_teacher(logits_m,
+                                                      teacher_temp)
 
-    # Updating the center
-    self.cls_head_loss.update_center(p_m
-                                     )
+      # Updating the center: from the centered softmax output (released) or from the raw logits (DINO)
+      self.cls_head_loss.update_center(
+          logits_m if self.cls_head_cfg.centering == "logits" else p_m)
 
     # Computing the Classification Loss
     loss_cls, result = self.cls_head_loss(p_hat_m,
                                           p_m,
                                           result)
+
+    if self.cls_head_cfg.koleo:
+      # one random masked token per clip, so neighbours come from different clips
+      B, N = bottleneck.shape[:2]
+      pick = torch.randint(N, (B,), device=bottleneck.device)
+      koleo = koleo_loss(bottleneck[torch.arange(B, device=bottleneck.device), pick]).mean()
+      result["koleo"] = koleo.item()
+      # spread over the tokens so that the criterion's sum / sample_size gives the batch mean
+      result["loss_koleo"] = koleo.expand(loss_cls.numel())
 
     self.do_ema_step(teacher_model=self.cls_teacher_head,
                      student_model=self.cls_student_head,
@@ -333,6 +354,8 @@ class GeneralModel(BaseFairseqModel):
     """Function that adds all the necessary variables and modules to work with
     Classification loss"""
     self.cls_head_cfg = cls_head_cfg
+    assert cls_head_cfg.centering in ("probs", "logits", "sinkhorn"), \
+        f"unknown cls_head_cfg.centering {cls_head_cfg.centering}"
 
     self.cls_head_loss = Cls_Loss(out_dim=self.cls_head_cfg.head_dim_out)
 
